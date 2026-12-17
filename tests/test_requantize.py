@@ -6,12 +6,14 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, helper, numpy_helper, version_converter
 from onnx.reference import ReferenceEvaluator
 
+from compare import collect_outputs, create_session, errors
 from tiny_model import INPUT_NAME, INPUT_SHAPE, write_tiny_models
-from vtaq import make_conv_integer_ort_compatible, power_of_two_requantize, requantize_qlinearconv
-from vtaq.requantize import MAX_ALU_SHIFT
+from vtaq import move_quantize_to_contrib, power_of_two_requantize, requantize_qlinearconv
+from vtaq.graph import default_opset
+from vtaq.requantize import MAX_ALU_SHIFT, SHIFT_OPSET
 
 VTAR_UTILS = Path(os.environ.get("VTAR_UTILS", r"C:\vtar\repo\python\vtar\utils.py"))
 PADS = (1, 1, 1, 1)
@@ -113,7 +115,10 @@ def test_rewrite_matches_vtar_semantics(per_channel, left_shift):
     rewritten, replaced = requantize_qlinearconv(model)
     onnx.checker.check_model(rewritten)
     assert replaced == ["conv"]
-    assert "QLinearConv" not in {node.op_type for node in rewritten.graph.node}
+    assert default_opset(rewritten) == SHIFT_OPSET
+    op_types = {node.op_type for node in rewritten.graph.node}
+    assert "BitShift" in op_types
+    assert not op_types & {"QLinearConv", "Mod", "Div", "Mul"}
     result = ReferenceEvaluator(rewritten).run(None, {"x": x})[0]
     np.testing.assert_array_equal(result, vtar_reference(constants, x))
 
@@ -123,9 +128,7 @@ def test_onnxruntime_matches_reference_evaluator(per_channel, left_shift):
     model, _, x = qlinearconv_case(1, per_channel, left_shift)
     rewritten, _ = requantize_qlinearconv(model)
     expected = ReferenceEvaluator(rewritten).run(None, {"x": x})[0]
-    runnable = make_conv_integer_ort_compatible(rewritten)
-    onnx.checker.check_model(runnable)
-    np.testing.assert_array_equal(run_onnxruntime(runnable, {"x": x}), expected)
+    np.testing.assert_array_equal(run_onnxruntime(rewritten, {"x": x}), expected)
 
 
 def test_node_selection():
@@ -144,10 +147,39 @@ def test_quantized_tiny_model(tmp_path, per_channel):
     count = sum(node.op_type == "QLinearConv" for node in model.graph.node)
     rewritten, replaced = requantize_qlinearconv(model)
     assert count == len(replaced) == 2
-    runnable = make_conv_integer_ort_compatible(rewritten)
+    runnable = move_quantize_to_contrib(rewritten)
     onnx.checker.check_model(runnable)
     feed = {INPUT_NAME: np.random.default_rng(3).standard_normal(INPUT_SHAPE).astype(np.float32)}
     expected = run_onnxruntime(model, feed)
     actual = run_onnxruntime(runnable, feed)
     assert actual.shape == expected.shape
     assert np.isfinite(actual).all()
+
+
+@pytest.mark.parametrize("per_channel", [False, True])
+def test_contrib_quantize_matches_onnx_quantize(tmp_path, per_channel):
+    quantized_path = tmp_path / "qop.onnx"
+    write_tiny_models(tmp_path / "float.onnx", quantized_path, per_channel)
+    model = onnx.load(str(quantized_path))
+    converted = version_converter.convert_version(model, SHIFT_OPSET)
+    moved = move_quantize_to_contrib(converted)
+    assert {node.domain for node in moved.graph.node if "QuantizeLinear" in node.op_type} == {"com.microsoft"}
+    feed = {INPUT_NAME: np.random.default_rng(4).standard_normal(INPUT_SHAPE).astype(np.float32)}
+    np.testing.assert_array_equal(run_onnxruntime(moved, feed), run_onnxruntime(model, feed))
+
+
+def test_compare_reports_mse(tmp_path):
+    float_path = tmp_path / "float.onnx"
+    quantized_path = tmp_path / "qop.onnx"
+    write_tiny_models(float_path, quantized_path, True)
+    rewritten, _ = requantize_qlinearconv(onnx.load(str(quantized_path)))
+    sessions = {
+        "float": create_session(onnx.load(str(float_path))),
+        "qlinearconv": create_session(onnx.load(str(quantized_path))),
+        "rewritten": create_session(move_quantize_to_contrib(rewritten)),
+    }
+    report = errors(collect_outputs(sessions, 4, 1))["output"]
+    assert report["float mean square"] > 0
+    for pair in ("float vs qlinearconv", "float vs rewritten", "qlinearconv vs rewritten"):
+        mse, largest = report[pair]
+        assert np.isfinite(mse) and 0 <= mse <= largest**2

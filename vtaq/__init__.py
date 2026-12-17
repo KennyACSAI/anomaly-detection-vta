@@ -1,8 +1,8 @@
-from .ort_compat import make_conv_integer_ort_compatible
+from .ort_compat import move_quantize_to_contrib
 from .requantize import power_of_two_requantize, requantize_qlinearconv
 
 __all__ = [
-    "make_conv_integer_ort_compatible",
+    "move_quantize_to_contrib",
     "power_of_two_requantize",
     "requantize_qlinearconv",
 ]

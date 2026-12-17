@@ -2,7 +2,7 @@ import argparse
 
 import onnx
 
-from vtaq import make_conv_integer_ort_compatible, requantize_qlinearconv
+from vtaq import move_quantize_to_contrib, requantize_qlinearconv
 
 
 def main():
@@ -14,7 +14,7 @@ def main():
     args = parser.parse_args()
     model, replaced = requantize_qlinearconv(onnx.load(args.input), args.node)
     if args.ort:
-        model = make_conv_integer_ort_compatible(model)
+        model = move_quantize_to_contrib(model)
     onnx.checker.check_model(model)
     onnx.save(model, args.output)
     print(f"replaced {len(replaced)} qlinearconv nodes {' '.join(replaced)}")

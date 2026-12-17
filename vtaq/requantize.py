@@ -1,5 +1,5 @@
 import numpy as np
-from onnx import helper
+from onnx import helper, version_converter
 
 from .graph import (
     NameGenerator,
@@ -13,7 +13,7 @@ from .graph import (
 )
 
 MAX_ALU_SHIFT = 15
-MIN_OPSET = 12
+SHIFT_OPSET = 28
 
 
 def power_of_two_requantize(x_scale, w_scale, y_scale, w, w_zero_point, bias):
@@ -35,13 +35,9 @@ def power_of_two_requantize(x_scale, w_scale, y_scale, w, w_zero_point, bias):
     return n.astype(np.int32), new_w, new_bias
 
 
-def shift_constants(n):
+def rounding_half(n):
     right = np.maximum(-n, 0)
-    left = np.maximum(n, 0)
-    half = np.where(right > 0, np.left_shift(1, np.maximum(right - 1, 0)), 0).astype(np.int32)
-    divisor = np.left_shift(1, right).astype(np.int32)
-    factor = np.left_shift(1, left).astype(np.int32)
-    return half, divisor, factor
+    return np.where(right > 0, np.left_shift(1, np.maximum(right - 1, 0)), 0).astype(np.int32)
 
 
 def scalar_if_uniform(array):
@@ -67,7 +63,7 @@ def requantized_conv_nodes(graph, initializers, names, node):
     n = np.maximum(n, -2 * MAX_ALU_SHIFT)
     if (n > MAX_ALU_SHIFT + 1).any():
         raise ValueError(f"{node.name} needs a left shift bigger than {MAX_ALU_SHIFT + 1}")
-    half, divisor, factor = shift_constants(n)
+    half = rounding_half(n)
     channel_shape = (1, -1, 1, 1) if n.ndim == 1 else ()
     base = node.name or node.output[0]
     nodes = []
@@ -87,13 +83,13 @@ def requantized_conv_nodes(graph, initializers, names, node):
         current = add_node("Add", "with_bias", [current, constant("bias", new_bias.reshape(1, -1, 1, 1))])
     if half.any():
         current = add_node("Add", "rounded", [current, constant("half", half.reshape(channel_shape))])
-    if (divisor > 1).any():
-        divisor_name = constant("divisor", divisor.reshape(channel_shape))
-        remainder = add_node("Mod", "remainder", [current, divisor_name], fmod=0)
-        exact = add_node("Sub", "without_remainder", [current, remainder])
-        current = add_node("Div", "right_shifted", [exact, divisor_name])
-    if (factor > 1).any():
-        current = add_node("Mul", "left_shifted", [current, constant("factor", factor.reshape(channel_shape))])
+    if (n != 0).any():
+        shift = constant("shift", n.reshape(channel_shape))
+        negated = add_node("Neg", "negated_shift", [shift])
+        left = add_node("BitShift", "left_shifted", [current, shift], direction="LEFT")
+        right = add_node("BitShift", "right_shifted", [current, negated], direction="RIGHT")
+        is_left = add_node("GreaterOrEqual", "is_left", [shift, constant("zero", np.array(0, np.int32))])
+        current = add_node("Where", "shifted", [is_left, left, right])
     if (y_zero != 0).any():
         current = add_node("Add", "with_zero_point", [current, constant("y_zero_point", y_zero.astype(np.int32))])
     y_info = np.iinfo(y_zero.dtype)
@@ -113,9 +109,10 @@ def requantized_conv_nodes(graph, initializers, names, node):
 
 
 def requantize_qlinearconv(model, node_names=None):
-    if default_opset(model) < MIN_OPSET:
-        raise ValueError(f"opset {MIN_OPSET} or newer is needed")
-    result = copy_model(model)
+    if default_opset(model) < SHIFT_OPSET:
+        result = version_converter.convert_version(model, SHIFT_OPSET)
+    else:
+        result = copy_model(model)
     graph = result.graph
     initializers = initializer_map(graph)
     names = NameGenerator(result)
